@@ -16,7 +16,7 @@
 </head>
 <body>
   <h1>About This Application</h1>
-  <p><a href="/statemap/">← Back to Home</a></p>
+  <p><a href="/">← Back to Home</a></p>
 
   <h2>Overview</h2>
   <p>
@@ -35,21 +35,35 @@
     cell lines across multiple gene sets.
   </p>
 
-  <h2>Clustering Analysis</h2>
-  <p>
-    Clusters are obtained using <b>Spectral Clustering</b> from scikit-learn:
-  </p>
-  <pre><code>SpectralClustering(
-    n_clusters = k,
-    affinity   = 'rbf',
-    gamma      = 5,
-    random_state = 70
-)</code></pre>
-  <p>
-    The <code>rbf</code> kernel with <code>gamma=5</code> defines similarity between cell lines
-    in the TriMap-reduced space. Cluster IDs are reordered along the x-axis of the embedding
-    for consistent visualization.
-  </p>
+
+<h2>Clustering Analysis</h2>
+<p>
+  Spectral clustering is performed on standardized gene-level features,
+  not the TriMap embedding. A symmetric 30-nearest-neighbor graph is
+  constructed using Euclidean distances and converted to Gaussian similarities.
+</p>
+<pre><code>D = kneighbors_graph(X, n_neighbors=30,
+    mode="distance", include_self=False)
+D = D.maximum(D.T)
+sigma = np.median(D.data) * 2
+
+A = D.copy()
+A.data = np.exp(-(A.data ** 2) / (2 * sigma ** 2))
+
+spectral = SpectralClustering(
+    n_clusters=k,
+    affinity="precomputed",
+    assign_labels="kmeans",
+    random_state=42
+)
+cls = spectral.fit_predict(A)</code></pre>
+<p>
+  Here, X is the standardized feature matrix. Cluster assignments
+  are calculated in the original feature space and visualized using
+  TriMap. Cluster IDs are reordered by their mean x-coordinate
+  in the embedding.
+</p>
+
 
   <h2>Feature Visualization</h2>
   <ul>
@@ -73,10 +87,10 @@
   </ul>
 
   <h2>Version Info</h2>
-  <p>Dataset: <b>DepMap 25Q2</b></p>
+  <p>Dataset: <b>DepMap 26Q1</b></p>
 
   <footer>
-    © 2025 Cancer StateMap — Licensed under
+    © 2026 Cancer StateMap — Licensed under
     <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank">CC BY 4.0</a>
   </footer>
 </body>

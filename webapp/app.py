@@ -1,21 +1,45 @@
-import matplotlib
-matplotlib.use('Agg')
+
 
 import pandas as pd
-chronos = pd.read_csv("./data/CRISPR_gene_effect.csv",index_col=0)
+import os
+#chronos_path = "../data/CRISPR_gene_effect.csv"
+#expression_path = "../data/CCLE_expression.csv"
+#sample_info_path = "../data/sample_info.csv"
+#mutation_path = "../data/Damaging_mutation.csv"
+#prism_path = "../data/PRISM.csv"
+
+chronos_path = '../../../../../Boston/26Q1/CRISPRGeneEffect.csv'
+expression_path ='../../../../../Boston/26Q1/26Q1_Expression.csv'
+sample_info_path = '../../../../../Boston/26Q1/Model.csv'
+mutation_path = '../../../../../Boston/26Q1/26Q1_DamagingMutation.csv'
+prism_path = '../../../../../Boston/26Q1/26Q1_PRISM.csv'
+
+for f in [chronos_path, expression_path, sample_info_path, mutation_path, prism_path]:
+    if not os.path.exists(f):
+        raise FileNotFoundError(f"{f} not found")
+print("All data files found.")
+
+import matplotlib
+matplotlib.use('Agg')
+chronos = pd.read_csv(chronos_path,index_col=0)
+expression = pd.read_csv(expression_path, index_col=0)
+sample_info = pd.read_csv(sample_info_path, index_col=0)
+mutation = pd.read_csv(mutation_path,index_col=0)
+prism = pd.read_csv(prism_path, index_col=0)
+
+print("Data files loaded successfully.")
+
 chronos.columns = [c.split()[0].upper() + '_Chronos' for c in chronos.columns]
-expression = pd.read_csv("./data/CCLE_expression.csv", index_col=0)
 expression.columns = [c.split()[0].upper()+'_Expression' for c in expression.columns]
 
-sample_info = pd.read_csv("./data/sample_info.csv", index_col=0)
-id_to_name = {i:n for i, n in zip(sample_info.index, sample_info["CCLE_Name"])}
-name_to_id = {n:i for i, n in zip(sample_info.index, sample_info["CCLE_Name"])}
-name_to_lineage = {n:l for n, l in zip(sample_info["CCLE_Name"], sample_info["lineage"])}
 
-prism = pd.read_csv("./data/PRISM.csv", index_col=0)
+id_to_name = {i:n for i, n in zip(sample_info.index, sample_info["StrippedCellLineName"])}
+name_to_id = {n:i for i, n in zip(sample_info.index, sample_info["StrippedCellLineName"])}
+name_to_lineage = {n:l for n, l in zip(sample_info["StrippedCellLineName"], sample_info["OncotreeLineage"])}
+
 prism.index = [id_to_name.get(i,'') for i in prism.index]
+prism.columns = [c.split()[0].upper()+'_PRISM' for c in prism.columns]
 
-mutation = pd.read_csv('./data/25Q2_damaging_mutations.csv',index_col=0)
 mutation.columns = [c.split()[0].upper()+'_Mutation' for c in mutation.columns]
 mutation.index = [id_to_name.get(i,"") for i in mutation.index]
 
@@ -23,7 +47,6 @@ ch_ex = chronos.join(expression,how='inner')
 ch_ex.index = [id_to_name[i] for i in ch_ex.index]
 ch_ex = ch_ex.dropna(axis=1)
 ch_ex = ch_ex[~ch_ex.index.isna()]
-
 
 #Imports and Utils
 
@@ -160,8 +183,11 @@ def reduce():
     embedding = trimap_reducer.fit_transform(scaled_data)
     embedding = StandardScaler().fit_transform(embedding)
 
-    npy_path = f"./tmp/{uid}/embedding.npy"
-    np.save(npy_path, embedding)
+    # Save both representations for this uid. Cluster the original standardized
+    # gene features; use the 2D TriMap embedding only for visualization.
+    os.makedirs(f"./tmp/{uid}", exist_ok=True)
+    np.save(f"./tmp/{uid}/scaled_data.npy", scaled_data)
+    np.save(f"./tmp/{uid}/embedding.npy", embedding)
 
     # Get cell line names for hover
     cell_line_names = ch_ex.index.astype(str).tolist()  # or adjust if your cell line names are elsewhere
@@ -216,9 +242,24 @@ def cluster():
     chr_genes = request.form.get("chr_genes", "").strip()
     exp_genes = request.form.get("exp_genes", "").strip()
 
-    spectral = SpectralClustering(n_clusters=n_clusters, affinity='rbf', random_state=70, gamma = 5)
-    #spectral = SpectralClustering(n_clusters=n_clusters, affinity='nearest_neighbors', random_state=70, n_neighbors=int(250/n_clusters))
-    cls = spectral.fit_predict(embedding)  # クラスタラベルを取得
+    # Build the affinity graph from the scaled gene features, not TriMap coordinates.
+    X = np.load(f"./tmp/{uid}/scaled_data.npy")
+    if X.shape[0] != embedding.shape[0]:
+        raise ValueError("Scaled features and TriMap embedding have different sample counts.")
+    D = kneighbors_graph(X, n_neighbors=min(30, X.shape[0] - 1), mode="distance", include_self=False)
+    D = D.maximum(D.T)
+    nonzero_dist = D.data
+    sigma = np.median(nonzero_dist) * 2
+    if not np.isfinite(sigma) or sigma <= 0:
+        raise ValueError("Cannot compute Gaussian affinity: neighborhood distances have zero scale.")
+    A = D.copy()
+    A.data = np.exp(-(A.data ** 2) / (2 * sigma ** 2))
+
+    spectral = SpectralClustering(
+        n_clusters=n_clusters, affinity="precomputed",
+        assign_labels="kmeans", random_state=42
+    )
+    cls = spectral.fit_predict(A)
     cls = reorder_clusters_by_x(embedding, cls)
     cls_path = f"./tmp/{uid}/cls.npy"
     np.save(cls_path, cls)
@@ -282,9 +323,9 @@ def cluster():
                       type='scattergl')
     
     plot_div = fig.to_html(full_html=False)
-    with open(f"./tmp/{uid}/plot.html", "w") as f:
+    with open(f"./tmp/{uid}/plot.html", "w", encoding="utf-8") as f:
         f.write(plot_div)
-    with open(f"./tmp/{uid}/param.json", "w") as f:
+    with open(f"./tmp/{uid}/param.json", "w",encoding="utf-8") as f:
         json.dump({
             "n_clusters": n_clusters,
             "chr_genes": chr_genes,
@@ -591,6 +632,7 @@ import tempfile
 import os
 import math
 
+
 @app.route("/download_summary", methods=["POST"])
 def download_summary():
     # --- 1. リクエストからデータを取得 ---
@@ -601,140 +643,116 @@ def download_summary():
     last_chr_genes = [g.strip().upper() for g in request.form.get("chr_genes", "").strip().split('\n')]
     last_exp_genes = [g.strip().upper() for g in request.form.get("exp_genes", "").strip().split('\n')]
 
-    # 一時PDFファイルを管理するための変数
-    temp_pdf_path = None
-    try:
-        # --- 2. PDFキャンバスの準備 ---
-        # delete=False で、後で手動で削除できるようにする
-        temp_pdf_file = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
-        temp_pdf_path = temp_pdf_file.name
-        temp_pdf_file.close() # ファイルハンドルはすぐに閉じる
+    # Keep the PDF in memory so Windows can send it without a temporary-file lock.
+    pdf_buffer = BytesIO()
+    c = canvas.Canvas(pdf_buffer, pagesize=A4)
+    width, height = A4
 
-        c = canvas.Canvas(temp_pdf_path, pagesize=A4)
-        width, height = A4
-
-        # --- 3. PDFの1ページ目（概要テキスト）を作成 ---
-        c.setFont("Helvetica-Bold", 18)
-        c.drawString(50, height - 60, "TriMap Clustering Summary")
-        c.setFont("Helvetica", 12)
-        y = height - 100
-        c.drawString(50, y, f"Number of clusters: {n_clusters}")
-        y -= 20
-        
-        # (wrap_text_list 関数は元のコードと同じなので省略)
-        def wrap_text_list(title, genes, maxlen=80):
-            lines = []
-            line = title
-            for g in genes:
-                if len(line) + len(g) + 2 > maxlen:
-                    lines.append(line)
-                    line = "    " + g
+    # --- 3. PDFの1ページ目（概要テキスト）を作成 ---
+    c.setFont("Helvetica-Bold", 18)
+    c.drawString(50, height - 60, "TriMap Clustering Summary")
+    c.setFont("Helvetica", 12)
+    y = height - 100
+    c.drawString(50, y, f"Number of clusters: {n_clusters}")
+    y -= 20
+    
+    # (wrap_text_list 関数は元のコードと同じなので省略)
+    def wrap_text_list(title, genes, maxlen=80):
+        lines = []
+        line = title
+        for g in genes:
+            if len(line) + len(g) + 2 > maxlen:
+                lines.append(line)
+                line = "    " + g
+            else:
+                if line.endswith(":"):
+                    line += " " + g
                 else:
-                    if line.endswith(":"):
-                        line += " " + g
-                    else:
-                        line += ", " + g
-            if line: lines.append(line)
-            return lines
-            
-        text_lines = []
-        for line in wrap_text_list("Chronos genes:", last_chr_genes): text_lines.append(line)
-        for line in wrap_text_list("Expression genes:", last_exp_genes): text_lines.append(line)
+                    line += ", " + g
+        if line: lines.append(line)
+        return lines
+        
+    text_lines = []
+    for line in wrap_text_list("Chronos genes:", last_chr_genes): text_lines.append(line)
+    for line in wrap_text_list("Expression genes:", last_exp_genes): text_lines.append(line)
 
-        for line in text_lines:
-            c.drawString(50, y, line)
-            y -= 16
+    for line in text_lines:
+        c.drawString(50, y, line)
+        y -= 16
 
-        # --- 4. PDFの2ページ目（クラスタ散布図）を作成 ---
-        temp_img_path = None
-        try:
-            # (オブジェクト指向APIを使用してプロットを生成)
-            fig, ax = plt.subplots(figsize=(5, 5))
-            for i in sorted(set(cls_global)):
-                idx = (cls_global == i)
-                ax.scatter(embedding_global[idx, 0], embedding_global[idx, 1], label=f"Cluster {i}", s=10)
-            
-            ax.legend(fontsize=8)
-            ax.set_xlabel("Component 1")
-            ax.set_ylabel("Component 2")
-            ax.set_title("TriMap: colored by cluster")
-            
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as temp_img_file:
-                temp_img_path = temp_img_file.name
-            
-            fig.savefig(temp_img_path, bbox_inches="tight", dpi=120)
-            plt.close(fig) # 必ずfigオブジェクトを閉じる
+    # --- 4. PDFの2ページ目（クラスタ散布図）を作成 ---
+    fig, ax = plt.subplots(figsize=(5, 5))
+    for i in sorted(set(cls_global)):
+        idx = (cls_global == i)
+        ax.scatter(embedding_global[idx, 0], embedding_global[idx, 1], label=f"Cluster {i}", s=10)
+    ax.legend(fontsize=8)
+    ax.set_xlabel("Component 1")
+    ax.set_ylabel("Component 2")
+    ax.set_title("TriMap: colored by cluster")
 
-            # PDFに描画
-            img_max_h = y - 60
-            img_w = 400
-            img_h = min(400, img_max_h)
-            c.setFont("Helvetica", 14)
-            c.drawString(50, y-20, "Cluster-colored scatter map")
-            c.drawImage(ImageReader(temp_img_path), 80, max(60, y - img_h - 40), width=img_w, height=img_h, preserveAspectRatio=True)
-            c.showPage()
-        finally:
-            # 一時画像ファイルを確実に削除
-            if temp_img_path and os.path.exists(temp_img_path):
-                os.unlink(temp_img_path)
-
-        # --- 5. PDFの3ページ目以降（各遺伝子の散布図）を作成 ---
-        all_features = [g + "_Chronos" for g in last_chr_genes] + [g + "_Expression" for g in last_exp_genes]
-        generated_images = [] # 生成した画像ファイルのパスを管理するリスト
-        try:
-            for feature_name in all_features:
-                if feature_name not in ch_ex.columns:
-                    continue
-                
-                # (オブジェクト指向APIを使用してプロットを生成)
-                fig, ax = plt.subplots(figsize=(3, 3))
-                values = ch_ex[feature_name].values
-                vmin, vmax = np.percentile(values, 5), np.percentile(values, 95)
-                
-                sc = ax.scatter(embedding_global[:, 0], embedding_global[:, 1], c=values, cmap="RdBu", s=10, vmax=vmax, vmin=vmin)
-                ax.set_xlabel("C1")
-                ax.set_ylabel("C2")
-                ax.set_title(feature_name)
-                fig.colorbar(sc, ax=ax, label="", fraction=0.04, pad=0.04)
-
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as temp_img_file:
-                    img_path = temp_img_file.name
-                
-                fig.savefig(img_path, bbox_inches="tight", dpi=120)
-                plt.close(fig) # 必ずfigオブジェクトを閉じる
-                generated_images.append((feature_name, img_path))
-
-            # 生成したすべての画像をPDFに描画
-            plots_per_page = 9
-            num_pages = math.ceil(len(generated_images) / plots_per_page)
-            for page_num in range(num_pages):
-                c.setFont("Helvetica-Bold", 14)
-                c.drawString(50, height - 60, f"Scatter plots colored by feature (page {page_num + 1})")
-                
-                page_images = generated_images[page_num * plots_per_page:(page_num + 1) * plots_per_page]
-                for k, (feature, path) in enumerate(page_images):
-                    i, j = k % 3, k // 3
-                    x = 45 + i * (150 + 25)
-                    y = height - 100 - (j + 1) * 125 - j * 25
-                    c.drawImage(ImageReader(path), x, y, width=150, height=125, preserveAspectRatio=True)
-                c.showPage()
-        finally:
-            # このセクションで生成したすべての一時画像ファイルを確実に削除
-            for _, path in generated_images:
-                if os.path.exists(path):
-                    os.unlink(path)
-
-        # --- 6. PDFを保存して送信 ---
-        c.save()
-        return send_file(
-            temp_pdf_path,
-            mimetype="application/pdf",
-            as_attachment=True,
-            download_name="trimap_summary.pdf"
-        )
+    img_buffer = BytesIO()
+    try:
+        fig.savefig(img_buffer, format="png", bbox_inches="tight", dpi=120)
     finally:
-        if temp_pdf_path and os.path.exists(temp_pdf_path):
-            os.unlink(temp_pdf_path)
+        plt.close(fig)
+    img_buffer.seek(0)
+    img_max_h = y - 60
+    img_w = 400
+    img_h = min(400, img_max_h)
+    c.setFont("Helvetica", 14)
+    c.drawString(50, y-20, "Cluster-colored scatter map")
+    c.drawImage(ImageReader(img_buffer), 80, max(60, y - img_h - 40), width=img_w, height=img_h, preserveAspectRatio=True)
+    c.showPage()
+
+    # --- 5. PDFの3ページ目以降（各遺伝子の散布図）を作成 ---
+    all_features = [g + "_Chronos" for g in last_chr_genes] + [g + "_Expression" for g in last_exp_genes]
+    generated_images = []  # (feature name, in-memory PNG)
+    for feature_name in all_features:
+        if feature_name not in ch_ex.columns:
+            continue
+        fig, ax = plt.subplots(figsize=(3, 3))
+        values = ch_ex[feature_name].values
+        vmin, vmax = np.percentile(values, 5), np.percentile(values, 95)
+        sc = ax.scatter(embedding_global[:, 0], embedding_global[:, 1], c=values, cmap="RdBu", s=10, vmax=vmax, vmin=vmin)
+        ax.set_xlabel("C1")
+        ax.set_ylabel("C2")
+        ax.set_title(feature_name)
+        fig.colorbar(sc, ax=ax, label="", fraction=0.04, pad=0.04)
+
+        img_buffer = BytesIO()
+        try:
+            fig.savefig(img_buffer, format="png", bbox_inches="tight", dpi=120)
+        finally:
+            plt.close(fig)
+        img_buffer.seek(0)
+        generated_images.append((feature_name, img_buffer))
+
+    plots_per_page = 9
+    num_pages = math.ceil(len(generated_images) / plots_per_page)
+    for page_num in range(num_pages):
+        c.setFont("Helvetica-Bold", 14)
+        c.drawString(50, height - 60, f"Scatter plots colored by feature (page {page_num + 1})")
+        page_images = generated_images[page_num * plots_per_page:(page_num + 1) * plots_per_page]
+        for k, (feature, img_buffer) in enumerate(page_images):
+            i, j = k % 3, k // 3
+            x = 45 + i * (150 + 25)
+            y = height - 100 - (j + 1) * 125 - j * 25
+            c.drawImage(ImageReader(img_buffer), x, y, width=150, height=125, preserveAspectRatio=True)
+        c.showPage()
+
+    # Finalize the PDF before handing the in-memory buffer to Flask.
+    c.save()
+    pdf_buffer.seek(0)
+    return send_file(
+        pdf_buffer,
+        mimetype="application/pdf",
+        as_attachment=True,
+        download_name="trimap_summary.pdf"
+    )
+
+@app.route("/document", methods=["GET"])
+def document():
+    return render_template("document.html")
 
 if __name__ == "__main__":
     app.run()
